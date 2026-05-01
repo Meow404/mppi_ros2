@@ -1,0 +1,3 @@
+#!/usr/bin/env python3
+from mppi_ros2.mppi_node import main
+main()

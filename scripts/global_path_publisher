@@ -1,0 +1,3 @@
+#!/usr/bin/env python3
+from mppi_ros2.global_path_publisher import main
+main()

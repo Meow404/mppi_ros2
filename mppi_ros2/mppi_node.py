@@ -178,7 +178,8 @@ def load_map_dist_field(yaml_path: str, car_width: float, resolution: float):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def laserscan_to_grids(scan, car_x, car_y, car_yaw,
-                       grid_size=10.0, resolution=0.05, car_width=0.30):
+                       grid_size=10.0, resolution=0.05, car_width=0.30,
+                       return_raw=False):
     from scipy.ndimage import binary_dilation, distance_transform_edt
 
     W  = int(grid_size / resolution)
@@ -204,6 +205,8 @@ def laserscan_to_grids(scan, car_x, car_y, car_yaw,
     occ_inf = binary_dilation(raw_occ, structure=struct).astype(np.float32)
     lidar_dist = distance_transform_edt(1.0 - occ_inf).astype(np.float32) * resolution
     meta = np.array([ox, oy, resolution], dtype=np.float32)
+    if return_raw:
+        return raw_occ.astype(np.float32), occ_inf, lidar_dist, meta
     return occ_inf, lidar_dist, meta
 
 
@@ -284,17 +287,22 @@ class MPPINode(Node):
             f"backend={jax.default_backend()}  "
             f"taper_alpha={p.taper_alpha}  output_smoothing={p.output_smoothing}")
 
-        # Load static map
-        map_yaml  = self.get_parameter("map_yaml_path").value
-        car_width = float(self.get_parameter("car_width").value)
-        grid_res  = float(self.get_parameter("grid_resolution").value)
-        map_result = load_map_dist_field(map_yaml, car_width, grid_res)
-        if map_result is not None:
-            self._map_dist, self._map_meta = map_result
-            self.get_logger().info(f"Map loaded: {self._map_dist.shape}  res={self._map_meta[2]:.3f}")
-        else:
+        # Static map is only needed when this node owns raw scan processing.
+        # In the default centralized pipeline, lidar_processor owns map filtering.
+        if bool(self.get_parameter("use_perception_topics").value):
             self._map_dist = self._map_meta = None
-            self.get_logger().info("No map — lidar-only mode")
+            self.get_logger().info("Using centralized perception topics")
+        else:
+            map_yaml  = self.get_parameter("map_yaml_path").value
+            car_width = float(self.get_parameter("car_width").value)
+            grid_res  = float(self.get_parameter("grid_resolution").value)
+            map_result = load_map_dist_field(map_yaml, car_width, grid_res)
+            if map_result is not None:
+                self._map_dist, self._map_meta = map_result
+                self.get_logger().info(f"Map loaded: {self._map_dist.shape}  res={self._map_meta[2]:.3f}")
+            else:
+                self._map_dist = self._map_meta = None
+                self.get_logger().info("No map — lidar-only mode")
 
         self.controller = MPPIController(p)
         self.get_logger().info("JIT warm-up complete ✓")
@@ -330,6 +338,7 @@ class MPPINode(Node):
         path_topic  = str(self.get_parameter("path_topic").value)
         speed_topic = str(self.get_parameter("speed_topic").value)
         drive_topic = str(self.get_parameter("drive_topic").value)
+        use_perception_topics = bool(self.get_parameter("use_perception_topics").value)
 
         mode = str(self.get_parameter("mode").value)
         if mode == "hardware":
@@ -338,7 +347,27 @@ class MPPINode(Node):
         else:
             self.create_subscription(Odometry, odom_topic, self._odom_cb, sq)
 
-        self.create_subscription(LaserScan,         scan_topic,  self._scan_cb,  sq)
+        if use_perception_topics:
+            self.create_subscription(
+                OccupancyGrid,
+                str(self.get_parameter("local_occupancy_topic").value),
+                self._occupancy_cb,
+                rq,
+            )
+            self.create_subscription(
+                Float32MultiArray,
+                str(self.get_parameter("distance_topic").value),
+                self._distance_cb,
+                rq,
+            )
+            self.create_subscription(
+                Float32,
+                str(self.get_parameter("ftg_topic").value),
+                self._ftg_cb,
+                rq,
+            )
+        else:
+            self.create_subscription(LaserScan, scan_topic, self._scan_cb, sq)
         self.create_subscription(Path,              path_topic,  self._path_cb,  lq)
         self.create_subscription(Float32MultiArray, speed_topic, self._speed_cb, lq)
 
@@ -401,6 +430,10 @@ class MPPINode(Node):
         D("odom_topic",         "/ego_racecar/odom")
         D("pose_topic",         "/pf/viz/inferred_pose")
         D("scan_topic",         "/scan")
+        D("use_perception_topics", True)
+        D("local_occupancy_topic", "/perception/local_occupancy")
+        D("distance_topic",        "/perception/local_distance")
+        D("ftg_topic",             "/perception/ftg_steering")
         D("path_topic",         "/global_path")
         D("speed_topic",        "/global_speed")
         D("drive_topic",        "/drive")
@@ -481,6 +514,43 @@ class MPPINode(Node):
                 v  = float(np.clip(v, 0.0, self.controller.params.v_max))
             self._last_pose_t = now_s
             self._state = np.array([xy[0], xy[1], yaw, v], dtype=np.float32)
+
+    def _occupancy_cb(self, msg: OccupancyGrid):
+        if msg.info.width == 0 or msg.info.height == 0:
+            return
+        arr = np.asarray(msg.data, dtype=np.float32).reshape(
+            (msg.info.height, msg.info.width))
+        occ = np.where(arr > 50.0, 1.0, 0.0).astype(np.float32)
+        meta = np.array([
+            msg.info.origin.position.x,
+            msg.info.origin.position.y,
+            msg.info.resolution,
+        ], dtype=np.float32)
+        with self._lock:
+            self._occ = occ
+            self._og_meta = meta
+
+    def _distance_cb(self, msg: Float32MultiArray):
+        data = np.asarray(msg.data, dtype=np.float32)
+        if data.size < 5:
+            return
+        ox, oy, res, width, height = data[:5]
+        width_i = int(width)
+        height_i = int(height)
+        expected = 5 + width_i * height_i
+        if width_i <= 0 or height_i <= 0 or data.size != expected:
+            self.get_logger().warn(
+                f"Ignoring malformed distance field: got {data.size}, expected {expected}")
+            return
+        dist = data[5:].reshape((height_i, width_i)).astype(np.float32)
+        meta = np.array([ox, oy, res], dtype=np.float32)
+        with self._lock:
+            self._dist = dist
+            self._og_meta = meta
+
+    def _ftg_cb(self, msg: Float32):
+        with self._lock:
+            self._ftg_delta = float(msg.data)
 
     def _scan_cb(self, msg: LaserScan):
         with self._lock:

@@ -35,6 +35,7 @@ ament_python_install_package(${PROJECT_NAME})
 install(PROGRAMS
   scripts/mppi_node
   scripts/global_path_publisher
+  scripts/lidar_processor
   DESTINATION lib/${PROJECT_NAME}
 )
 

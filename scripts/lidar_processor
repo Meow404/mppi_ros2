@@ -1,0 +1,5 @@
+#!/usr/bin/env python3
+from mppi_ros2.lidar_processor import main
+
+if __name__ == "__main__":
+    main()

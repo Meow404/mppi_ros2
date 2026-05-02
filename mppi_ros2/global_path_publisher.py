@@ -27,9 +27,8 @@ from rclpy.node import Node
 from rclpy.qos import (QoSProfile, DurabilityPolicy,
                         ReliabilityPolicy, HistoryPolicy)
 
-from nav_msgs.msg import Path, Odometry
+from nav_msgs.msg import OccupancyGrid, Path, Odometry
 from geometry_msgs.msg import PoseStamped
-from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Float32MultiArray
 
 
@@ -148,6 +147,7 @@ class GlobalPathPublisher(Node):
         self.declare_parameter("odom_topic",      "/ego_racecar/odom")
         self.declare_parameter("pose_topic",      "/pf/viz/inferred_pose")
         self.declare_parameter("scan_topic",      "/scan")
+        self.declare_parameter("dynamic_occupancy_topic", "/perception/dynamic_occupancy")
         self.declare_parameter("speed_min",        1.5)   # m/s — mapped to slowest waypoint
         self.declare_parameter("speed_max",        6.0)   # m/s — mapped to fastest waypoint
         self.declare_parameter("trajectory_csv_paths", "")
@@ -165,7 +165,7 @@ class GlobalPathPublisher(Node):
         mode                 = str(self.get_parameter("mode").value)
         odom_top             = str(self.get_parameter("odom_topic").value)
         pose_top             = str(self.get_parameter("pose_topic").value)
-        scan_top             = str(self.get_parameter("scan_topic").value)
+        obstacle_top         = str(self.get_parameter("dynamic_occupancy_topic").value)
         speed_min            = float(self.get_parameter("speed_min").value)
         speed_max            = float(self.get_parameter("speed_max").value)
         csv_paths            = parse_csv_paths(csv_path, trajectory_csv_paths)
@@ -225,11 +225,11 @@ class GlobalPathPublisher(Node):
         else:
             self.create_subscription(Odometry, odom_top, self._odom_cb, sensor_qos)
             pose_log = odom_top
-        self.create_subscription(LaserScan, scan_top, self._scan_cb, sensor_qos)
+        self.create_subscription(OccupancyGrid, obstacle_top, self._obstacle_grid_cb, sensor_qos)
         self.create_timer(1.0 / rate_hz, self._publish_window)
 
         self.get_logger().info(
-            f"GlobalPathPublisher ready: mode={mode} pose={pose_log} scan={scan_top} "
+            f"GlobalPathPublisher ready: mode={mode} pose={pose_log} obstacles={obstacle_top} "
             f"trajectories={len(self._trajectories)}")
 
     # ── Odom callback: update nearest-index in a local band ─────────────────
@@ -244,27 +244,25 @@ class GlobalPathPublisher(Node):
         self._car_yaw = yaw_from_quaternion(msg.pose.orientation)
         self._update_nearest_indices()
 
-    def _scan_cb(self, msg: LaserScan):
-        ranges = np.asarray(msg.ranges, dtype=np.float32)
-        if ranges.size == 0:
+    def _obstacle_grid_cb(self, msg: OccupancyGrid):
+        if msg.info.width == 0 or msg.info.height == 0:
             return
 
-        max_range = min(float(self.get_parameter("trajectory_obstacle_max_range").value),
-                        float(msg.range_max))
-        angles = msg.angle_min + np.arange(ranges.size, dtype=np.float32) * msg.angle_increment
-        valid = np.isfinite(ranges) & (ranges >= msg.range_min) & (ranges <= max_range)
-        if not np.any(valid):
+        grid = np.asarray(msg.data, dtype=np.int16).reshape(
+            (msg.info.height, msg.info.width))
+        occupied = grid > 50
+        if not np.any(occupied):
             self._obstacle_xy = np.empty((0, 2), dtype=np.float32)
             self._last_scan_time = self.get_clock().now().nanoseconds * 1e-9
             return
 
-        x_local = ranges[valid] * np.cos(angles[valid])
-        y_local = ranges[valid] * np.sin(angles[valid])
-        c = math.cos(self._car_yaw)
-        s = math.sin(self._car_yaw)
-        points = np.empty((x_local.size, 2), dtype=np.float32)
-        points[:, 0] = self._car_xy[0] + c * x_local - s * y_local
-        points[:, 1] = self._car_xy[1] + s * x_local + c * y_local
+        iy, ix = np.nonzero(occupied)
+        res = float(msg.info.resolution)
+        ox = float(msg.info.origin.position.x)
+        oy = float(msg.info.origin.position.y)
+        points = np.empty((ix.size, 2), dtype=np.float32)
+        points[:, 0] = ox + (ix.astype(np.float32) + 0.5) * res
+        points[:, 1] = oy + (iy.astype(np.float32) + 0.5) * res
         self._obstacle_xy = points
         self._last_scan_time = self.get_clock().now().nanoseconds * 1e-9
 

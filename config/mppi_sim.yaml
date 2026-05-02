@@ -14,12 +14,37 @@ global_path_publisher:
     # Optional comma-separated list. If empty, launch arg csv_path is used.
     # Example: "/abs/path/line_a.csv,/abs/path/line_b.csv"
     trajectory_csv_paths: ""
-    trajectory_block_radius:       0.35
+    trajectory_block_radius:       0.20
     trajectory_obstacle_max_range: 8.0
     trajectory_obstacle_max_age:   0.5
     trajectory_obstacle_min_points: 1
     trajectory_switch_log_period:  1.0
     trajectory_relocalize_distance: 2.0
+    dynamic_occupancy_topic: "/perception/dynamic_occupancy"
+
+# ══════════════════════════════════════════════════════════════════════════════
+# lidar_processor
+# ══════════════════════════════════════════════════════════════════════════════
+lidar_processor:
+  ros__parameters:
+    mode:            "simulation"
+    odom_topic:      "/ego_racecar/odom"
+    pose_topic:      "/pf/viz/inferred_pose"
+    scan_topic:      "/scan"
+    map_frame:       "map"
+    grid_size:       10.0
+    grid_resolution: 0.05
+    car_width:       0.30
+    map_yaml_path:   "/home/stephen/Workspace/spring-2026/ESE-6150/mppi_ros2/config/hof_race.yaml"
+    map_filter_distance: 0.20
+    local_occupancy_topic:   "/perception/local_occupancy"
+    dynamic_occupancy_topic: "/perception/dynamic_occupancy"
+    distance_topic:          "/perception/local_distance"
+    ftg_topic:               "/perception/ftg_steering"
+    ftg_bubble_radius: 0.5
+    ftg_max_range:     3.0
+    ftg_lookahead:     1.5
+    wheelbase:         0.33
 
 # ══════════════════════════════════════════════════════════════════════════════
 # mppi_controller
@@ -107,6 +132,10 @@ mppi_controller:
     odom_topic:         "/ego_racecar/odom"
     pose_topic:         "/pf/viz/inferred_pose"
     scan_topic:         "/scan"
+    use_perception_topics: true
+    local_occupancy_topic: "/perception/local_occupancy"
+    distance_topic:        "/perception/local_distance"
+    ftg_topic:             "/perception/ftg_steering"
     path_topic:         "/global_path"
     speed_topic:        "/global_speed"
     drive_topic:        "/drive"

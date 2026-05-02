@@ -61,6 +61,18 @@ def launch_setup(context, *args, **kwargs):
         ],
     )
 
+    lidar_processor_node = Node(
+        package="mppi_ros2",
+        executable="lidar_processor",
+        name="lidar_processor",
+        output="screen",
+        emulate_tty=True,
+        parameters=[
+            params_file,
+            {"use_sim_time": LaunchConfiguration("use_sim_time")},
+        ],
+    )
+
     mppi_node = Node(
         package="mppi_ros2",
         executable="mppi_node",
@@ -73,4 +85,4 @@ def launch_setup(context, *args, **kwargs):
         ],
     )
 
-    return [log_params, path_publisher_node, mppi_node]
+    return [log_params, path_publisher_node, lidar_processor_node, mppi_node]

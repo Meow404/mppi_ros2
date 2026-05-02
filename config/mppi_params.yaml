@@ -1,94 +1,104 @@
 # ══════════════════════════════════════════════════════════════════════════════
-# global_path_publisher parameters
+# global_path_publisher
 # ══════════════════════════════════════════════════════════════════════════════
 global_path_publisher:
   ros__parameters:
     frame_id:        "map"
     publish_rate_hz: 10.0
     odom_topic:      "/ego_racecar/odom"
-
-    # Speed profile remapping
-    # The CSV speed range [csv_min, csv_max] is linearly remapped to
-    # [speed_min, speed_max] before being sent to the MPPI controller.
-    # Profile shape is preserved — slow corners stay slow relative to straights.
-    #
-    # Your CSV:  2.63 m/s (corners) → 9.70 m/s (straights)
-    # Example below maps that to 1.5 → 5.0 m/s for a conservative first run.
-    # Raise speed_max gradually once the car is tracking cleanly.
-    speed_min:  1.5     # m/s  — target speed at slowest waypoint
-    speed_max:  5.0     # m/s  — target speed at fastest waypoint
-
+    speed_min:       1.5
+    speed_max:       5.0
 
 # ══════════════════════════════════════════════════════════════════════════════
-# mppi_controller parameters
+# mppi_controller
 # ══════════════════════════════════════════════════════════════════════════════
 mppi_controller:
   ros__parameters:
 
     # ── Sampling ──────────────────────────────────────────────────────────────
-    num_samples:        1024      # K — more = better, needs GPU above 2048
-    horizon:            50        # T — 50 × 0.05 s = 2.5 s lookahead
-    dt:                 0.05      # Δt [s]
+    num_samples:        1024
+    horizon:            50
+    dt:                 0.05
 
-    # ── Noise σ ───────────────────────────────────────────────────────────────
-    sigma_delta:        0.08      # steering [rad]
-    sigma_accel:        0.8       # acceleration [m/s²]
+    # ── Noise ─────────────────────────────────────────────────────────────────
+    sigma_delta:        0.16
+    sigma_accel:        0.8
 
-    # ── Temperature λ ─────────────────────────────────────────────────────────
-    temperature:        0.05
+    # ── Sampling bias ─────────────────────────────────────────────────────────
+    # Centers MPPI steering samples around a pure-pursuit guess from the path.
+    # Set path_bias_weight: 0.0 to return to unbiased warm-start sampling.
+    path_bias_weight:       0.30
+    path_bias_lookahead:    1.0
+    path_bias_speed_gain:   0.15
+
+    # ── Temperature ───────────────────────────────────────────────────────────
+    # Must be ~cost_spread/5. With these weights spread ≈ 1500 → temp ≈ 300.
+    temperature:        300.0
 
     # ── Vehicle ───────────────────────────────────────────────────────────────
     wheelbase:          0.33
-    v_min:              3.0
-    v_max:              5.0
-    delta_max:          0.35      # [rad]
-    accel_min:         -4.0
-    accel_max:          4.0
+    car_width:          0.30      # used for lidar grid inflation
+    v_min:              0.0
+    v_max:              8.0
+    delta_max:          0.35
+    accel_min:          -4.0
+    accel_max:           4.0
 
     # ── Cost weights ──────────────────────────────────────────────────────────
-    w_track:           15.0
-    w_heading:          3.0
-    w_speed:            2.0
-    w_smooth:           0.5
-    w_obstacle:       100.0
+    w_track:            100.0
+    w_heading:           3.0
+    w_speed:             2.0
+    w_smooth:            0.5
+    w_obstacle:        300.0      # lidar occupancy hard collision
+    w_collision:      1500.0      # hard distance-field collision
+    collision_radius:    0.05     # [m] after map/lidar inflation
+
+    # Map distance field repulsion
+    # Active within repulsion_radius metres of any obstacle (map or lidar).
+    # Set w_repulsion: 0.0 to disable.
+    w_repulsion:        80.0
+    repulsion_radius:    0.2      # [m]
+
+    # ── Heading discount ──────────────────────────────────────────────────────
+    # heading_discount ∈ (0, 1]:
+    #   1.0 → uniform heading cost across horizon (old behaviour)
+    #   0.97 → last step pays full cost, first step pays 0.97^49 ≈ 0.22×
+    #   0.90 → first step pays 0.90^49 ≈ 0.005× (aggressive late-only)
+    # Use 0.95–0.98 for smooth driving. Lower = more jitter from early steps.
+    heading_discount:    0.97
 
     # ── Node ──────────────────────────────────────────────────────────────────
-    control_frequency:  20.0
-
-    # ── Occupancy grid ────────────────────────────────────────────────────────
+    control_frequency:  50.0
     grid_size:          10.0
     grid_resolution:     0.05
 
     # ── EMA output filters ────────────────────────────────────────────────────
-    # y[t] = α·x[t] + (1-α)·y[t-1]
-    # α=1.0 → no filter,  α→0.0 → heavy smoothing
-    ema_alpha_delta:    0.4       # steering — lower = smoother but slower cornering
-    ema_alpha_speed:    0.6       # speed    — higher so it tracks the profile quickly
+    ema_alpha_delta:     0.25
+    ema_alpha_speed:     0.4
 
+    # ── Static map (optional) ─────────────────────────────────────────────────
+    # Set to your map.yaml path to enable long-range wall avoidance.
+    # Leave empty ("") for lidar-only mode.
+    # Example: "/home/docker-user/maps/track.yaml"
+    map_yaml_path:       "/home/stephen/Workspace/spring-2026/ESE-6150/mppi_ros2/config/hof_race.yaml"
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TUNING GUIDE
+# TUNING
 # ══════════════════════════════════════════════════════════════════════════════
+# Still jittery steering:
+#   heading_discount: 0.97 → 0.93  (discount early steps more aggressively)
+#   ema_alpha_delta: 0.25 → 0.15
+#   w_smooth: 0.5 → 1.5
 #
-# First run on a new track
-#   speed_min: 1.0   speed_max: 3.0   (very slow, confirm tracking)
-#   → raise speed_max by 0.5 m/s each lap until it feels aggressive
+# Car doesn't react fast enough to corners:
+#   heading_discount: 0.97 → 0.99  (more uniform = stronger early signal)
+#   ema_alpha_delta: 0.25 → 0.35
+#   sigma_delta: 0.08 → 0.12
 #
-# Steering chatters
-#   sigma_delta: 0.08 → 0.05
-#   temperature: 0.05 → 0.08
-#   w_smooth:    0.5  → 1.0
-#   ema_alpha_delta: 0.4 → 0.25
+# Car clips walls (with map loaded):
+#   w_repulsion: 30 → 60
+#   repulsion_radius: 0.8 → 1.2
 #
-# Car weaves / slow oscillation
-#   w_heading: 3.0 → 5.0
-#   w_track:  15.0 → 20.0
-#
-# Car undershoots corners (cuts inside)
-#   sigma_delta: 0.08 → 0.12   (explore wider)
-#   temperature: 0.05 → 0.03   (be greedier)
-#
-# Car too slow on straights
-#   speed_max: raise by 0.5 m/s increments
-#   w_speed:   2.0 → 3.0
+# Speed surges:
+#   ema_alpha_speed: 0.4 → 0.25
 # ══════════════════════════════════════════════════════════════════════════════

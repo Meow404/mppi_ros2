@@ -110,14 +110,18 @@ class GlobalPathPublisher(Node):
         self.declare_parameter("csv_path",        "")
         self.declare_parameter("frame_id",        "map")
         self.declare_parameter("publish_rate_hz", 10.0)
+        self.declare_parameter("mode",            "simulation")
         self.declare_parameter("odom_topic",      "/ego_racecar/odom")
+        self.declare_parameter("pose_topic",      "/pf/viz/inferred_pose")
         self.declare_parameter("speed_min",        1.5)   # m/s — mapped to slowest waypoint
         self.declare_parameter("speed_max",        6.0)   # m/s — mapped to fastest waypoint
 
         csv_path  = self.get_parameter("csv_path").value
         frame_id  = self.get_parameter("frame_id").value
         rate_hz   = float(self.get_parameter("publish_rate_hz").value)
+        mode      = self.get_parameter("mode").value
         odom_top  = self.get_parameter("odom_topic").value
+        pose_top  = self.get_parameter("pose_topic").value
         speed_min = float(self.get_parameter("speed_min").value)
         speed_max = float(self.get_parameter("speed_max").value)
 
@@ -163,15 +167,27 @@ class GlobalPathPublisher(Node):
         self._path_pub  = self.create_publisher(Path,              "/global_path",  latched_qos)
         self._speed_pub = self.create_publisher(Float32MultiArray, "/global_speed", latched_qos)
 
-        self.create_subscription(Odometry, odom_top, self._odom_cb, sensor_qos)
+        if mode == "hardware":
+            self.create_subscription(PoseStamped, pose_top, self._pose_cb, sensor_qos)
+            pose_log = pose_top
+        else:
+            self.create_subscription(Odometry, odom_top, self._odom_cb, sensor_qos)
+            pose_log = odom_top
         self.create_timer(1.0 / rate_hz, self._publish_window)
 
-        self.get_logger().info("GlobalPathPublisher ready ✓")
+        self.get_logger().info(f"GlobalPathPublisher ready ✓ mode={mode} pose={pose_log}")
 
     # ── Odom callback: update nearest-index in a local band ─────────────────
 
     def _odom_cb(self, msg: Odometry):
         self._car_xy[:] = [msg.pose.pose.position.x, msg.pose.pose.position.y]
+        self._update_nearest_index()
+
+    def _pose_cb(self, msg: PoseStamped):
+        self._car_xy[:] = [msg.pose.position.x, msg.pose.position.y]
+        self._update_nearest_index()
+
+    def _update_nearest_index(self):
 
         band = 30
         lo   = (self._nn_idx - band) % self._N

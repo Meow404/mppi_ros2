@@ -1,0 +1,125 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# global_path_publisher
+# ══════════════════════════════════════════════════════════════════════════════
+global_path_publisher:
+  ros__parameters:
+    frame_id:        "map"
+    publish_rate_hz: 10.0
+    mode:            "hardware"
+    odom_topic:      "/ego_racecar/odom"
+    pose_topic:      "/pf/viz/inferred_pose"
+    speed_min:       0.5
+    speed_max:       1.0
+
+# ══════════════════════════════════════════════════════════════════════════════
+# mppi_controller
+# ══════════════════════════════════════════════════════════════════════════════
+mppi_controller:
+  ros__parameters:
+
+    # ── Sampling ──────────────────────────────────────────────────────────────
+    num_samples:        1024
+    horizon:            50
+    dt:                 0.05
+
+    # ── Noise ─────────────────────────────────────────────────────────────────
+    sigma_delta:        0.12
+    sigma_accel:        0.8
+
+    # ── Sampling bias ─────────────────────────────────────────────────────────
+    # Centers MPPI steering samples around a pure-pursuit guess from the path.
+    # Set path_bias_weight: 0.0 to return to unbiased warm-start sampling.
+    path_bias_weight:       0.40
+    path_bias_lookahead:    0.8
+    path_bias_speed_gain:   0.15
+
+    # ── Temperature ───────────────────────────────────────────────────────────
+    # Must be ~cost_spread/5. With these weights spread ≈ 1500 → temp ≈ 300.
+    temperature:        300.0
+
+    # ── Vehicle ───────────────────────────────────────────────────────────────
+    wheelbase:          0.33
+    car_width:          0.30      # used for lidar grid inflation
+    v_min:              0.0
+    v_max:              1.5
+    min_command_speed:   0.5      # guard against zero-valued /global_speed
+    delta_max:          0.35
+    accel_min:          -4.0
+    accel_max:           4.0
+
+    # ── Cost weights ──────────────────────────────────────────────────────────
+    w_track:            80.0
+    w_heading:           3.0
+    w_speed:             2.0
+    w_smooth:            0.5
+    w_obstacle:        300.0      # lidar occupancy hard collision
+    w_collision:      1500.0      # hard distance-field collision
+    collision_radius:    0.05     # [m] after map/lidar inflation
+
+    # Map distance field repulsion
+    # Active within repulsion_radius metres of any obstacle (map or lidar).
+    # Set w_repulsion: 0.0 to disable.
+    w_repulsion:        80.0
+    repulsion_radius:    0.2      # [m]
+
+    # ── Heading discount ──────────────────────────────────────────────────────
+    # heading_discount ∈ (0, 1]:
+    #   1.0 → uniform heading cost across horizon (old behaviour)
+    #   0.97 → last step pays full cost, first step pays 0.97^49 ≈ 0.22×
+    #   0.90 → first step pays 0.90^49 ≈ 0.005× (aggressive late-only)
+    # Use 0.95–0.98 for smooth driving. Lower = more jitter from early steps.
+    heading_discount:    0.97
+
+    # ── Node ──────────────────────────────────────────────────────────────────
+    control_frequency:  50.0
+    mode:               "hardware"
+    odom_topic:         "/ego_racecar/odom"
+    pose_topic:         "/pf/viz/inferred_pose"
+    scan_topic:         "/scan"
+    path_topic:         "/global_path"
+    speed_topic:        "/global_speed"
+    drive_topic:        "/drive"             # hardware/mux may be remapped
+    map_frame:          "map"
+    base_frame:         "base_link"
+    grid_size:          10.0
+    grid_resolution:     0.05
+
+    # ── EMA output filters ────────────────────────────────────────────────────
+    ema_alpha_delta:     0.25
+    ema_alpha_speed:     0.4
+
+    # ── Static map (optional) ─────────────────────────────────────────────────
+    # Set to your map.yaml path to enable long-range wall avoidance.
+    # Leave empty ("") for lidar-only mode.
+    # Example: "/home/docker-user/maps/track.yaml"
+    map_yaml_path:       ""
+
+    # ── Simulated random map obstacles ────────────────────────────────────────
+    # Obstacles are injected into the static map distance field at startup.
+    # Keep false on hardware.
+    simulate_random_obstacles: false
+    random_obstacle_count: 6
+    random_obstacle_radius: 0.25
+    random_obstacle_min_wall_clearance: 0.6
+    random_obstacle_seed: 7
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TUNING
+# ══════════════════════════════════════════════════════════════════════════════
+# Still jittery steering:
+#   heading_discount: 0.97 → 0.93  (discount early steps more aggressively)
+#   ema_alpha_delta: 0.25 → 0.15
+#   w_smooth: 0.5 → 1.5
+#
+# Car doesn't react fast enough to corners:
+#   heading_discount: 0.97 → 0.99  (more uniform = stronger early signal)
+#   ema_alpha_delta: 0.25 → 0.35
+#   sigma_delta: 0.08 → 0.12
+#
+# Car clips walls (with map loaded):
+#   w_repulsion: 30 → 60
+#   repulsion_radius: 0.8 → 1.2
+#
+# Speed surges:
+#   ema_alpha_speed: 0.4 → 0.25
+# ══════════════════════════════════════════════════════════════════════════════

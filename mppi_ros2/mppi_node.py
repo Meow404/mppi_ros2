@@ -410,6 +410,9 @@ class MPPINode(Node):
             f"heading_discount={p.heading_discount}"
         )
 
+        self._map_frame = str(self.get_parameter("map_frame").value)
+        self._base_frame = str(self.get_parameter("base_frame").value)
+
         # Load static map (optional)
         map_yaml   = self.get_parameter("map_yaml_path").value
         car_width  = self.get_parameter("car_width").value
@@ -448,6 +451,8 @@ class MPPINode(Node):
 
         self._lock    = threading.Lock()
         self._state   : np.ndarray | None = None
+        self._last_pose_xy : np.ndarray | None = None
+        self._last_pose_time : float | None = None
         self._path    : np.ndarray | None = None
         self._speeds  : np.ndarray | None = None
         self._occ     : np.ndarray | None = None
@@ -456,6 +461,8 @@ class MPPINode(Node):
 
         self._ema_delta : float | None = None
         self._ema_speed : float | None = None
+        self._last_wait_log = 0.0
+        self._last_drive_log = 0.0
 
         sensor_qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -468,12 +475,25 @@ class MPPINode(Node):
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
             history=HistoryPolicy.KEEP_LAST, depth=1)
 
-        self.create_subscription(Odometry,          "/ego_racecar/odom", self._odom_cb,  sensor_qos)
-        self.create_subscription(LaserScan,         "/scan",             self._scan_cb,  sensor_qos)
-        self.create_subscription(Path,              "/global_path",      self._path_cb,  latched_qos)
-        self.create_subscription(Float32MultiArray, "/global_speed",     self._speed_cb, latched_qos)
+        mode = str(self.get_parameter("mode").value)
+        odom_topic = str(self.get_parameter("odom_topic").value)
+        pose_topic = str(self.get_parameter("pose_topic").value)
+        scan_topic = str(self.get_parameter("scan_topic").value)
+        path_topic = str(self.get_parameter("path_topic").value)
+        speed_topic = str(self.get_parameter("speed_topic").value)
+        drive_topic = str(self.get_parameter("drive_topic").value)
 
-        self._drive_pub = self.create_publisher(AckermannDriveStamped, "/drive",           reliable_qos)
+        if mode == "hardware":
+            self.create_subscription(PoseStamped, pose_topic, self._pose_cb, sensor_qos)
+            pose_log = pose_topic
+        else:
+            self.create_subscription(Odometry, odom_topic, self._odom_cb, sensor_qos)
+            pose_log = odom_topic
+        self.create_subscription(LaserScan,         scan_topic,  self._scan_cb,  sensor_qos)
+        self.create_subscription(Path,              path_topic,  self._path_cb,  latched_qos)
+        self.create_subscription(Float32MultiArray, speed_topic, self._speed_cb, latched_qos)
+
+        self._drive_pub = self.create_publisher(AckermannDriveStamped, drive_topic, reliable_qos)
         self._traj_pub  = self.create_publisher(Path,                  "/mppi/trajectory", reliable_qos)
         self._occ_pub   = self.create_publisher(OccupancyGrid,         "/mppi/local_occupancy", reliable_qos)
         self._dist_pub  = self.create_publisher(OccupancyGrid,         "/mppi/local_distance",  reliable_qos)
@@ -483,7 +503,9 @@ class MPPINode(Node):
         freq = float(self.get_parameter("control_frequency").value)
         self.create_timer(1.0 / freq, self._control_loop)
 
-        self.get_logger().info("MPPI node ready — waiting for /global_path…")
+        self.get_logger().info(
+            f"MPPI node ready — mode={mode} pose={pose_log} scan={scan_topic} "
+            f"path={path_topic} drive={drive_topic}")
 
     # ── Parameters ────────────────────────────────────────────────────────────
 
@@ -501,6 +523,7 @@ class MPPINode(Node):
         D("wheelbase",          0.33)
         D("v_min",              0.0)
         D("v_max",              8.0)
+        D("min_command_speed",   1.0)
         D("delta_max",          0.35)
         D("accel_min",         -4.0)
         D("accel_max",          4.0)
@@ -515,6 +538,15 @@ class MPPINode(Node):
         D("repulsion_radius",   0.9)
         D("heading_discount",   0.97)
         D("control_frequency",  20.0)
+        D("mode",               "simulation")
+        D("odom_topic",         "/ego_racecar/odom")
+        D("pose_topic",         "/pf/viz/inferred_pose")
+        D("scan_topic",         "/scan")
+        D("path_topic",         "/global_path")
+        D("speed_topic",        "/global_speed")
+        D("drive_topic",        "/drive")
+        D("map_frame",          "map")
+        D("base_frame",         "base_link")
         D("grid_size",          10.0)
         D("grid_resolution",    0.05)
         D("car_width",          0.30)
@@ -571,6 +603,23 @@ class MPPINode(Node):
         with self._lock:
             self._state = s
 
+    def _pose_cb(self, msg: PoseStamped):
+        now_s = self.get_clock().now().nanoseconds * 1e-9
+        xy = np.array([msg.pose.position.x, msg.pose.position.y], dtype=np.float32)
+        yaw = yaw_from_quaternion(msg.pose.orientation)
+
+        v = 0.0
+        if self._last_pose_xy is not None and self._last_pose_time is not None:
+            dt = max(now_s - self._last_pose_time, 1e-3)
+            v = float(np.linalg.norm(xy - self._last_pose_xy) / dt)
+            v = float(np.clip(v, 0.0, self.controller.params.v_max))
+
+        s = np.array([xy[0], xy[1], yaw, v], dtype=np.float32)
+        with self._lock:
+            self._state = s
+            self._last_pose_xy = xy
+            self._last_pose_time = now_s
+
     def _scan_cb(self, msg: LaserScan):
         with self._lock:
             state = self._state
@@ -595,7 +644,7 @@ class MPPINode(Node):
             stamp = msg.header.stamp
             if stamp.sec == 0 and stamp.nanosec == 0:
                 stamp = self.get_clock().now().to_msg()
-            frame_id = "map"
+            frame_id = self._map_frame
             max_dist = float(self.controller.params.repulsion_radius)
             self._occ_pub.publish(occupancy_to_grid_msg(occ, meta, stamp, frame_id))
             self._dist_pub.publish(dist_field_to_grid_msg(dist, meta, stamp, frame_id, max_dist))
@@ -615,6 +664,16 @@ class MPPINode(Node):
             with self._lock:
                 self._speeds = arr
 
+    def _publish_random_obstacles(self):
+        if len(self._sim_obstacles) == 0:
+            return
+        msg = random_obstacles_marker_msg(
+            self._sim_obstacles,
+            self.get_clock().now().to_msg(),
+            self._map_frame,
+        )
+        self._rand_obs_pub.publish(msg)
+
     # ── Control loop ──────────────────────────────────────────────────────────
 
     def _control_loop(self):
@@ -627,6 +686,18 @@ class MPPINode(Node):
             meta   = self._og_meta
 
         if state is None or path is None:
+            now_s = self.get_clock().now().nanoseconds * 1e-9
+            if now_s - self._last_wait_log > 1.0:
+                self._last_wait_log = now_s
+                missing = []
+                if state is None:
+                    if str(self.get_parameter("mode").value) == "hardware":
+                        missing.append(str(self.get_parameter("pose_topic").value))
+                    else:
+                        missing.append(str(self.get_parameter("odom_topic").value))
+                if path is None:
+                    missing.append(str(self.get_parameter("path_topic").value))
+                self.get_logger().warn(f"MPPI waiting for {', '.join(missing)}")
             return
 
         p       = self.controller.params
@@ -668,6 +739,15 @@ class MPPINode(Node):
         dists     = np.linalg.norm(path[:, :2] - state[:2], axis=1)
         nn_idx    = int(np.argmin(dists))
         raw_speed = float(np.clip(speeds[nn_idx], p.v_min, p.v_max))
+        min_cmd_speed = float(self.get_parameter("min_command_speed").value)
+        if raw_speed <= 1e-3 and min_cmd_speed > 0.0:
+            now_s = self.get_clock().now().nanoseconds * 1e-9
+            if now_s - self._last_drive_log > 1.0:
+                self._last_drive_log = now_s
+                self.get_logger().warn(
+                    f"Nearest path speed is {raw_speed:.3f}; "
+                    f"using min_command_speed={min_cmd_speed:.2f}")
+            raw_speed = min_cmd_speed
 
         if self._ema_delta is None:
             self._ema_delta = raw_delta
@@ -686,13 +766,21 @@ class MPPINode(Node):
 
         drive = AckermannDriveStamped()
         drive.header.stamp                  = self.get_clock().now().to_msg()
-        drive.header.frame_id               = "base_link"
+        drive.header.frame_id               = self._base_frame
         drive.drive.steering_angle          = fd
         drive.drive.steering_angle_velocity = 0.0
         drive.drive.speed                   = fs
         drive.drive.acceleration            = 0.0
         drive.drive.jerk                    = 0.0
         self._drive_pub.publish(drive)
+
+        now_s = self.get_clock().now().nanoseconds * 1e-9
+        if now_s - self._last_drive_log > 2.0:
+            self._last_drive_log = now_s
+            self.get_logger().info(
+                f"drive speed={fs:.2f} steer={fd:.3f} "
+                f"raw_speed={raw_speed:.2f} nn={nn_idx} "
+                f"scan={'yes' if self._occ is not None else 'no'}")
 
         self._publish_trajectory(state)
 
@@ -703,7 +791,7 @@ class MPPINode(Node):
 
         msg              = Path()
         msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = "map"
+        msg.header.frame_id = self._map_frame
         for s in pts:
             ps = PoseStamped()
             ps.header = msg.header

@@ -5,7 +5,9 @@ global_path_publisher:
   ros__parameters:
     frame_id:        "map"
     publish_rate_hz: 10.0
+    mode:            "simulation"
     odom_topic:      "/ego_racecar/odom"
+    pose_topic:      "/pf/viz/inferred_pose"
     speed_min:       1.5
     speed_max:       5.0
 
@@ -40,6 +42,7 @@ mppi_controller:
     car_width:          0.30      # used for lidar grid inflation
     v_min:              0.0
     v_max:              8.0
+    min_command_speed:   1.0      # guard against zero-valued /global_speed
     delta_max:          0.35
     accel_min:          -4.0
     accel_max:           4.0
@@ -69,6 +72,15 @@ mppi_controller:
 
     # ── Node ──────────────────────────────────────────────────────────────────
     control_frequency:  50.0
+    mode:               "simulation"
+    odom_topic:         "/ego_racecar/odom"  # hardware often: "/odom"
+    pose_topic:         "/pf/viz/inferred_pose"
+    scan_topic:         "/scan"
+    path_topic:         "/global_path"
+    speed_topic:        "/global_speed"
+    drive_topic:        "/drive"             # hardware/mux may be remapped
+    map_frame:          "map"
+    base_frame:         "base_link"
     grid_size:          10.0
     grid_resolution:     0.05
 
@@ -81,6 +93,15 @@ mppi_controller:
     # Leave empty ("") for lidar-only mode.
     # Example: "/home/docker-user/maps/track.yaml"
     map_yaml_path:       "/home/stephen/Workspace/spring-2026/ESE-6150/mppi_ros2/config/hof_race.yaml"
+
+    # ── Simulated random map obstacles ────────────────────────────────────────
+    # Obstacles are injected into the static map distance field at startup.
+    # Keep false on hardware.
+    simulate_random_obstacles: false
+    random_obstacle_count: 6
+    random_obstacle_radius: 0.25
+    random_obstacle_min_wall_clearance: 0.6
+    random_obstacle_seed: 7
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TUNING

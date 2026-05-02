@@ -8,8 +8,18 @@ global_path_publisher:
     mode:            "hardware"
     odom_topic:      "/ego_racecar/odom"
     pose_topic:      "/pf/viz/inferred_pose"
+    scan_topic:      "/scan"
     speed_min:       0.5
     speed_max:       1.0
+    # Optional comma-separated list. If empty, launch arg csv_path is used.
+    # Example: "/abs/path/line_a.csv,/abs/path/line_b.csv"
+    trajectory_csv_paths: ""
+    trajectory_block_radius:       0.35
+    trajectory_obstacle_max_range: 8.0
+    trajectory_obstacle_max_age:   0.5
+    trajectory_obstacle_min_points: 1
+    trajectory_switch_log_period:  1.0
+    trajectory_relocalize_distance: 2.0
 
 # ══════════════════════════════════════════════════════════════════════════════
 # mppi_controller

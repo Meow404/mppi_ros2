@@ -4,18 +4,28 @@ mppi_jax.py — JAX MPPI core for F1TENTH.
 State:  [x, y, yaw, v]
 Action: [steering_angle, accel]
 
-Features
-────────
-- Map distance field: static global distance field (from PGM map) passed
-  alongside lidar occupancy. Provides long-range repulsion from walls even
-  before lidar can see them. Combined with lidar at node level.
+Improvements over previous version (in order of safety / likelihood to succeed)
+────────────────────────────────────────────────────────────────────────────────
+1. Noise taper over horizon        σ(t) = σ₀ · max(floor, 1 − α·t/T)
+   Late-horizon samples explore less, preventing wild end-of-horizon trajectories.
 
-- Heading discount: heading cost is multiplied by a discount schedule
-  γ^(T-t), so early timesteps pay discounted heading cost and the last
-  step pays full cost. This prevents near-term yaw jitter caused by the
-  planner overcorrecting heading errors it can't yet act on.
-  γ=1.0 → uniform heading cost (old behaviour)
-  γ=0.9 → exponential ramp, late steps ~5× more expensive than early
+2. Absolute steering penalty       cost += w_steer · δ²
+   Complements Δδ smoothness — biases toward gentle arcs at all steps.
+
+3. Exponential hazard cost         cost += w_obs · exp(−margin / (0.3·band))
+   Steeper gradient near walls than quadratic, stronger avoidance signal.
+
+4. Collision early-exit mask       crashed samples get large_cost, rest zeroed
+   Stops wasted weight on doomed rollouts (JAX-safe: no break, uses carry mask).
+
+5. First-step plan smoothing       U_nom[0] ← α·u_opt[0] + (1-α)·U_nom_prev[0]
+   Feeds back into next iteration's sampling distribution, more principled than EMA.
+
+Pre-existing features kept unchanged
+─────────────────────────────────────
+- Map distance field (static PGM map + lidar blend)
+- Heading discount γ^(T-t)
+- Pure-pursuit / FTG nominal bias (bias_nominal_controls)
 """
 
 from __future__ import annotations
@@ -37,17 +47,29 @@ class MPPIParams:
     horizon:           int   = 50
     dt:                float = 0.05
 
-    # Noise σ
+    # Noise σ (base, before taper)
     sigma_delta:       float = 0.10
     sigma_accel:       float = 0.8
 
-    # Nominal sequence bias
+    # ── NEW: Noise taper ──────────────────────────────────────────────────────
+    # σ(t) = σ₀ · max(taper_floor, 1 − taper_alpha · t / (T-1))
+    # t=0 → full noise, t=T-1 → taper_floor × noise
+    # Set taper_alpha=0.0 to disable (old behaviour)
+    taper_alpha:       float = 0.5
+    taper_floor:       float = 0.3
+
+    # Nominal sequence bias (pure-pursuit or FTG)
     path_bias_weight:       float = 0.30
     path_bias_lookahead:    float = 1.0
     path_bias_speed_gain:   float = 0.15
 
-    # Temperature — set to ~cost_spread/5 (measure with diagnostics)
+    # Temperature
     temperature:       float = 300.0
+
+    # ── NEW: First-step plan smoothing ────────────────────────────────────────
+    # U_nom[0] ← output_smoothing·u_opt[0] + (1-output_smoothing)·U_nom_prev[0]
+    # 1.0 = no smoothing (old behaviour), 0.7 = blend 70% new / 30% previous
+    output_smoothing:  float = 0.8
 
     # Vehicle
     wheelbase:         float = 0.33
@@ -61,22 +83,24 @@ class MPPIParams:
     w_track:           float = 15.0
     w_heading:         float = 3.0
     w_speed:           float = 2.0
-    w_smooth:          float = 0.5
-    w_obstacle:        float = 100.0  # lidar occupancy hit
-    w_collision:       float = 1500.0  # hard map/lidar distance-field collision
-    collision_radius:  float = 0.05    # [m] after map/lidar inflation
-    w_repulsion:       float = 80.0    # map distance field repulsion
-    repulsion_radius:  float = 0.9     # [m] repulsion active within this dist
+    w_smooth:          float = 0.5    # Δδ between consecutive steps
+    # ── NEW: absolute steering penalty ───────────────────────────────────────
+    w_steer:           float = 0.05   # δ² — biases toward gentle arcs
+    w_obstacle:        float = 100.0  # lidar occupancy binary hit
+    w_collision:       float = 1500.0 # hard distance-field collision
+    collision_radius:  float = 0.05   # [m] — treat as crashed below this
+    # ── NEW: exponential hazard replaces quadratic repulsion ─────────────────
+    w_repulsion:       float = 80.0
+    repulsion_radius:  float = 0.9    # [m] hazard active within this
+    # ── NEW: large cost for crashed samples ───────────────────────────────────
+    large_cost:        float = 1.0e6
 
-    # Heading discount factor γ ∈ (0, 1]
-    # Heading weight at step t = w_heading * γ^(T - t)
-    # γ=1.0 → uniform (old behaviour)
-    # γ=0.9 → last step costs full weight, first step costs ~0.005×
+    # Heading discount
     heading_discount:  float = 0.97
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Dynamics  (RK4 kinematic bicycle — unchanged)
+# Dynamics (RK4 kinematic bicycle — unchanged)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _bicycle_deriv(state, action, L):
@@ -98,27 +122,30 @@ def kinematic_step(state, action, dt, L):
     return state + (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Nominal bias (pure-pursuit — unchanged)
+# ─────────────────────────────────────────────────────────────────────────────
+
 @partial(jax.jit, static_argnames=["params"])
 def bias_nominal_controls(state, U_nom, path, params):
     """
-    Nudge the sampling center toward a pure-pursuit steering guess.
-
-    MPPI still chooses the final action from sampled costs; this only gives the
-    randomization a better mean than "whatever won last cycle."
+    Nudge the sampling mean toward a pure-pursuit steering guess.
+    Called by compute() before sampling — gives MPPI a better starting point.
+    FTG bias (when enabled) is applied in the node before calling compute().
     """
     pos = state[:2]
-    d = jnp.linalg.norm(path[:, :2] - pos[None, :], axis=1)
-    nn = jnp.argmin(d)
+    d   = jnp.linalg.norm(path[:, :2] - pos[None, :], axis=1)
+    nn  = jnp.argmin(d)
 
-    lookahead = params.path_bias_lookahead + params.path_bias_speed_gain * jnp.maximum(state[3], 0.0)
-    idx = jnp.arange(path.shape[0])
-    candidates = (idx >= nn) & (d >= lookahead)
-    fallback = jnp.minimum(nn + 5, path.shape[0] - 1)
-    target_idx = jnp.where(jnp.any(candidates), jnp.argmax(candidates), fallback)
-    target = path[target_idx, :2]
+    lookahead   = params.path_bias_lookahead + params.path_bias_speed_gain * jnp.maximum(state[3], 0.0)
+    idx         = jnp.arange(path.shape[0])
+    candidates  = (idx >= nn) & (d >= lookahead)
+    fallback    = jnp.minimum(nn + 5, path.shape[0] - 1)
+    target_idx  = jnp.where(jnp.any(candidates), jnp.argmax(candidates), fallback)
+    target      = path[target_idx, :2]
 
-    dx = target[0] - state[0]
-    dy = target[1] - state[1]
+    dx    = target[0] - state[0]
+    dy    = target[1] - state[1]
     alpha = jnp.arctan2(
         jnp.sin(jnp.arctan2(dy, dx) - state[2]),
         jnp.cos(jnp.arctan2(dy, dx) - state[2]),
@@ -129,19 +156,37 @@ def bias_nominal_controls(state, U_nom, path, params):
     )
     pp_delta = jnp.clip(pp_delta, -params.delta_max, params.delta_max)
 
-    w = jnp.clip(params.path_bias_weight, 0.0, 1.0)
+    w        = jnp.clip(params.path_bias_weight, 0.0, 1.0)
     U_biased = U_nom.at[:, 0].set((1.0 - w) * U_nom[:, 0] + w * pp_delta)
     return U_biased
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Rollout  (unchanged)
+# Rollout — with noise taper and crash early-exit mask
 # ─────────────────────────────────────────────────────────────────────────────
 
 @partial(jax.jit, static_argnames=["params"])
 def rollout_trajectories(state0, U_nom, eps, params):
+    """
+    Roll out K perturbed trajectories.
+
+    NEW: noise taper applied before clipping.
+         eps[:, t, :] *= taper[t]  so late-horizon samples explore less.
+
+    Returns trajs (K, T+1, 4), U_pert (K, T, 2).
+    """
+    T = eps.shape[1]
+
+    # ── Noise taper ───────────────────────────────────────────────────────────
+    t_idx   = jnp.arange(T, dtype=jnp.float32)
+    taper   = jnp.maximum(
+        params.taper_floor,
+        1.0 - params.taper_alpha * t_idx / jnp.maximum(T - 1, 1),
+    )  # (T,)
+    eps_tapered = eps * taper[None, :, None]   # (K, T, 2)
+
     U_pert = jnp.clip(
-        U_nom[None] + eps,
+        U_nom[None] + eps_tapered,
         jnp.array([-params.delta_max, params.accel_min]),
         jnp.array([ params.delta_max, params.accel_max]),
     )
@@ -153,25 +198,25 @@ def rollout_trajectories(state0, U_nom, eps, params):
         _, states = jax.lax.scan(step, state0, u_seq)
         return states
 
-    traj_steps = jax.vmap(single_rollout)(U_pert)
+    traj_steps = jax.vmap(single_rollout)(U_pert)             # (K, T, 4)
     init  = jnp.broadcast_to(state0, (U_pert.shape[0], 1, 4))
-    trajs = jnp.concatenate([init, traj_steps], axis=1)
-    return trajs, U_pert
+    trajs = jnp.concatenate([init, traj_steps], axis=1)       # (K, T+1, 4)
+    return trajs, U_pert, eps_tapered
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Cost
+# Cost — with absolute steering, exponential hazard, crash masking
 # ─────────────────────────────────────────────────────────────────────────────
 
 @partial(jax.jit, static_argnames=["params"])
 def batch_trajectory_cost(
     trajs:      jnp.ndarray,   # (K, T+1, 4)
     U_pert:     jnp.ndarray,   # (K, T, 2)
-    path:       jnp.ndarray,   # (N, 3)  [x, y, yaw]
+    path:       jnp.ndarray,   # (N, 3)
     speeds:     jnp.ndarray,   # (N,)
-    occ:        jnp.ndarray,   # (H, W)  lidar occupancy
-    dist_field: jnp.ndarray,   # (H, W)  map distance field [m] (or lidar-only)
-    og_meta:    jnp.ndarray,   # (3,)    [ox, oy, resolution]
+    occ:        jnp.ndarray,   # (H, W)
+    dist_field: jnp.ndarray,   # (H, W)
+    og_meta:    jnp.ndarray,   # (3,)
     params:     MPPIParams,
 ) -> jnp.ndarray:               # (K,)
     K, Tp1, _ = trajs.shape
@@ -196,14 +241,9 @@ def batch_trajectory_cost(
     # ── Track cost ────────────────────────────────────────────────────────────
     track_cost = params.w_track * d_nn
 
-    # ── Heading cost with discount schedule ───────────────────────────────────
-    # discount[t] = γ^(T-t), t=0..T-1
-    # t=T-1 (last step) → γ^0 = 1.0  (full weight)
-    # t=0   (first step) → γ^(T-1)   (heavily discounted)
-    # This means yaw matching is enforced at the END of the horizon where
-    # the planner has had time to act, not at the start where it can't.
-    t_idx    = jnp.arange(T, dtype=jnp.float32)           # 0..T-1
-    discount = params.heading_discount ** (T - 1 - t_idx)  # (T,)
+    # ── Heading cost with discount ────────────────────────────────────────────
+    t_idx    = jnp.arange(T, dtype=jnp.float32)
+    discount = params.heading_discount ** (T - 1 - t_idx)
     yaw_err  = jnp.abs(jnp.arctan2(
         jnp.sin(yaws - ref_yaw), jnp.cos(yaws - ref_yaw)))
     heading_cost = params.w_heading * discount[None, :] * yaw_err
@@ -211,7 +251,7 @@ def batch_trajectory_cost(
     # ── Speed cost ────────────────────────────────────────────────────────────
     speed_cost = params.w_speed * (vs - ref_spd)**2
 
-    # ── Grid lookup helpers ───────────────────────────────────────────────────
+    # ── Grid lookup ───────────────────────────────────────────────────────────
     ox, oy, res = og_meta[0], og_meta[1], og_meta[2]
     H, W  = occ.shape
     pxi   = jnp.int32((xs - ox) / res)
@@ -220,42 +260,64 @@ def batch_trajectory_cost(
     pxi_c = jnp.clip(pxi, 0, W - 1)
     pyi_c = jnp.clip(pyi, 0, H - 1)
 
-    # ── Lidar occupancy collision cost ────────────────────────────────────────
+    # ── Lidar occupancy ───────────────────────────────────────────────────────
     occ_val  = jnp.where(in_b, occ[pyi_c, pxi_c], 0.0)
     obs_cost = params.w_obstacle * occ_val
 
-    # ── Distance-field collision + repulsion cost ────────────────────────────
-    # dist_field[y, x] = metres to nearest obstacle (0 inside obstacle).
-    # Collision is intentionally much larger than track/heading costs so the
-    # optimizer treats map walls as invalid, not merely inconvenient.
-    # Cost rises quadratically as distance falls below repulsion_radius.
-    # If no map is loaded, pass a large-value constant array — cost is zero.
-    dist_val = jnp.where(in_b, dist_field[pyi_c, pxi_c], params.repulsion_radius)
-    coll_cost = params.w_collision * (dist_val < params.collision_radius)
-    margin   = jnp.maximum(0.0, params.repulsion_radius - dist_val)
-    rep_cost = params.w_repulsion * margin**2
+    # ── Distance field ────────────────────────────────────────────────────────
+    dist_val  = jnp.where(in_b, dist_field[pyi_c, pxi_c], params.repulsion_radius + 1.0)
+    coll_cost = params.w_collision * (dist_val < params.collision_radius).astype(jnp.float32)
 
-    # ── Control smoothness ────────────────────────────────────────────────────
+    # ── NEW: exponential hazard ───────────────────────────────────────────────
+    # Replaces the old quadratic: w_repulsion * margin²
+    # exp(−margin / (0.3·band)) rises steeply as dist→0 and decays smoothly.
+    band      = jnp.maximum(params.repulsion_radius - params.collision_radius, 1e-3)
+    margin    = dist_val - params.collision_radius
+    rep_cost  = jnp.where(
+        (dist_val < params.repulsion_radius) & (dist_val >= params.collision_radius),
+        params.w_repulsion * jnp.exp(-jnp.maximum(margin, 0.0) / (0.3 * band)),
+        0.0,
+    )
+
+    # ── NEW: crash early-exit mask ────────────────────────────────────────────
+    # A sample "crashes" if it enters a cell where dist < collision_radius.
+    # Once crashed, all subsequent steps of that sample get large_cost.
+    # We implement this with a cumulative OR: crashed_mask[k,t] = any(crash[k,0..t])
+    crashed_step = (dist_val < params.collision_radius)  # (K, T) bool
+    # cummax via scan over T: carry = has_crashed_so_far
+    def crash_scan(carry, crash_t):
+        carry = carry | crash_t
+        return carry, carry
+    init_crash = jnp.zeros(K, dtype=bool)
+    _, crash_mask = jax.lax.scan(
+        crash_scan, init_crash, crashed_step.T)   # scan over T, each step shape (K,)
+    crash_mask = crash_mask.T                     # (K, T)
+    # Crashed steps get large_cost; non-crashed steps keep their cost
+    per_step_cost = (track_cost + heading_cost + speed_cost
+                     + obs_cost + coll_cost + rep_cost)
+    per_step_cost = jnp.where(crash_mask, params.large_cost, per_step_cost)
+
+    # ── NEW: absolute steering penalty ───────────────────────────────────────
+    # Penalise large steering angles directly (in addition to Δδ smoothness).
+    steer_cost = params.w_steer * U_pert[:, :, 0]**2
+
+    # ── Δδ smoothness ─────────────────────────────────────────────────────────
     du = jnp.diff(U_pert[:, :, 0], axis=1)
     smooth_cost = jnp.concatenate(
         [jnp.zeros((K, 1)), params.w_smooth * du**2], axis=1)
 
-    total = jnp.sum(
-        track_cost + heading_cost + speed_cost
-        + obs_cost + coll_cost + rep_cost + smooth_cost,
-        axis=1,
-    )
+    total = jnp.sum(per_step_cost + steer_cost + smooth_cost, axis=1)
     return total
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# MPPI step
+# MPPI step — with first-step plan smoothing
 # ─────────────────────────────────────────────────────────────────────────────
 
 @partial(jax.jit, static_argnames=["params"])
 def mppi_step(
     state0:     jnp.ndarray,   # (4,)
-    U_nom:      jnp.ndarray,   # (T, 2)
+    U_nom:      jnp.ndarray,   # (T, 2)  U_nom_prev (before update)
     eps:        jnp.ndarray,   # (K, T, 2)
     path:       jnp.ndarray,   # (N, 3)
     speeds:     jnp.ndarray,   # (N,)
@@ -264,20 +326,35 @@ def mppi_step(
     og_meta:    jnp.ndarray,   # (3,)
     params:     MPPIParams,
 ):
-    trajs, U_pert = rollout_trajectories(state0, U_nom, eps, params)
+    trajs, U_pert, eps_tapered = rollout_trajectories(state0, U_nom, eps, params)
     costs = batch_trajectory_cost(
         trajs, U_pert, path, speeds, occ, dist_field, og_meta, params)
 
-    beta  = jnp.min(costs)
-    w     = jnp.exp(-(costs - beta) / params.temperature)
-    w     = w / (jnp.sum(w) + 1e-10)
+    beta    = jnp.min(costs)
+    w       = jnp.exp(-(costs - beta) / params.temperature)
+    w       = w / (jnp.sum(w) + 1e-10)
 
-    delta_U = jnp.einsum("k,ktd->td", w, eps)
-    U_new   = jnp.clip(
+    # Weighted update uses tapered eps so the update is consistent with rollouts
+    delta_U = jnp.einsum("k,ktd->td", w, eps_tapered)
+    U_opt   = jnp.clip(
         U_nom + delta_U,
         jnp.array([-params.delta_max, params.accel_min]),
         jnp.array([ params.delta_max, params.accel_max]),
     )
+
+    # ── NEW: first-step plan smoothing ────────────────────────────────────────
+    # Blend the first action against the previous nominal rather than taking
+    # u_opt[0] raw. This propagates back into the next iteration's sampling
+    # distribution — more principled than output EMA in the node.
+    # Tail (t=1..T-1) is taken directly from u_opt.
+    a = params.output_smoothing
+    first_smoothed = a * U_opt[0] + (1.0 - a) * U_nom[0]
+    first_smoothed = jnp.clip(
+        first_smoothed,
+        jnp.array([-params.delta_max, params.accel_min]),
+        jnp.array([ params.delta_max, params.accel_max]),
+    )
+    U_new = U_opt.at[0].set(first_smoothed)
 
     optimal_action = U_new[0]
     U_shifted      = jnp.concatenate([U_new[1:], U_new[-1:]], axis=0)
@@ -303,7 +380,7 @@ class MPPIController:
         pt = jnp.zeros((10, 3))
         sp = jnp.zeros(10)
         oc = jnp.zeros((20, 20))
-        df = jnp.full((20, 20), 10.0)   # large = no repulsion
+        df = jnp.full((20, 20), 10.0)
         om = jnp.array([0.0, 0.0, 0.05])
         mppi_step(s, Un, e, pt, sp, oc, df, om, p)
 
@@ -315,12 +392,26 @@ class MPPIController:
         state:      jnp.ndarray,   # (4,)
         path:       jnp.ndarray,   # (N, 3)
         speeds:     jnp.ndarray,   # (N,)
-        occ:        jnp.ndarray,   # (H, W)  lidar occupancy
-        dist_field: jnp.ndarray,   # (H, W)  map+lidar distance field
-        og_meta:    jnp.ndarray,   # (3,)
+        occ:        jnp.ndarray,
+        dist_field: jnp.ndarray,
+        og_meta:    jnp.ndarray,
+        ftg_delta:  float | None = None,   # optional FTG warm-start delta
     ) -> tuple[float, float]:
         p = self.params
+
+        # Apply nominal bias: pure-pursuit from path, then optionally blend FTG
         self.U_nom = bias_nominal_controls(state, self.U_nom, path, p)
+
+        if ftg_delta is not None:
+            # Blend FTG steering into the first few steps of U_nom.
+            # Only the steering channel (index 0); accel left to PP.
+            # FTG tells MPPI "there's open space this way" — samples cluster there.
+            ftg_d = float(jnp.clip(ftg_delta, -p.delta_max, p.delta_max))
+            w     = p.path_bias_weight   # reuse same blend weight
+            blend_horizon = max(1, p.horizon // 4)   # bias first quarter of horizon
+            new_col = (1.0 - w) * self.U_nom[:blend_horizon, 0] + w * ftg_d
+            self.U_nom = self.U_nom.at[:blend_horizon, 0].set(
+                jnp.clip(new_col, -p.delta_max, p.delta_max))
 
         self.rng, key = jax.random.split(self.rng)
         eps = jax.random.normal(key, (p.num_samples, p.horizon, 2))

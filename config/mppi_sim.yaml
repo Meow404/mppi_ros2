@@ -8,8 +8,18 @@ global_path_publisher:
     mode:            "simulation"
     odom_topic:      "/ego_racecar/odom"
     pose_topic:      "/pf/viz/inferred_pose"
+    scan_topic:      "/scan"
     speed_min:       1.5
     speed_max:       5.0
+    # Optional comma-separated list. If empty, launch arg csv_path is used.
+    # Example: "/abs/path/line_a.csv,/abs/path/line_b.csv"
+    trajectory_csv_paths: ""
+    trajectory_block_radius:       0.35
+    trajectory_obstacle_max_range: 8.0
+    trajectory_obstacle_max_age:   0.5
+    trajectory_obstacle_min_points: 1
+    trajectory_switch_log_period:  1.0
+    trajectory_relocalize_distance: 2.0
 
 # ══════════════════════════════════════════════════════════════════════════════
 # mppi_controller
@@ -23,44 +33,65 @@ mppi_controller:
     dt:                 0.05
 
     # ── Noise ─────────────────────────────────────────────────────────────────
-    sigma_delta:        0.16
+    sigma_delta:        0.10
     sigma_accel:        0.8
 
-    # ── Sampling bias ─────────────────────────────────────────────────────────
-    # Centers MPPI steering samples around a pure-pursuit guess from the path.
-    # Set path_bias_weight: 0.0 to return to unbiased warm-start sampling.
-    path_bias_weight:       0.30
-    path_bias_lookahead:    1.0
-    path_bias_speed_gain:   0.15
+    # ── NEW: Noise taper over horizon ─────────────────────────────────────────
+    # σ(t) = σ₀ · max(taper_floor, 1 − taper_alpha · t/T)
+    # t=0 → full noise, t=T → taper_floor × noise
+    # taper_alpha=0.0 to disable (old behaviour)
+    taper_alpha:        0.5    # how fast noise decays toward horizon end
+    taper_floor:        0.3    # minimum noise fraction (never fully silenced)
+
+    # ── Nominal bias (PP warm-start) ──────────────────────────────────────────
+    path_bias_weight:      0.30
+    path_bias_lookahead:   1.0
+    path_bias_speed_gain:  0.15
 
     # ── Temperature ───────────────────────────────────────────────────────────
-    # Must be ~cost_spread/5. With these weights spread ≈ 1500 → temp ≈ 300.
-    temperature:        300.0
+    temperature:        300.0   # ~cost_spread/5; raise if eff_samples < 50
+
+    # ── NEW: First-step plan smoothing ────────────────────────────────────────
+    # u_nom[0] ← α·u_opt[0] + (1-α)·u_nom_prev[0]
+    # 1.0 = no smoothing, 0.7 = strong blend toward previous plan
+    # More principled than output EMA; also reduces jitter
+    output_smoothing:   0.8
 
     # ── Vehicle ───────────────────────────────────────────────────────────────
     wheelbase:          0.33
-    car_width:          0.30      # used for lidar grid inflation
     v_min:              0.0
     v_max:              8.0
-    min_command_speed:   1.0      # guard against zero-valued /global_speed
+    min_command_speed:  1.0
     delta_max:          0.35
-    accel_min:          -4.0
-    accel_max:           4.0
+    accel_min:         -4.0
+    accel_max:          4.0
 
     # ── Cost weights ──────────────────────────────────────────────────────────
     w_track:            100.0
     w_heading:           3.0
     w_speed:             2.0
-    w_smooth:            0.5
-    w_obstacle:        300.0      # lidar occupancy hard collision
-    w_collision:      1500.0      # hard distance-field collision
-    collision_radius:    0.05     # [m] after map/lidar inflation
+    w_smooth:            0.5    # Δδ penalty (anti-chatter)
 
-    # Map distance field repulsion
-    # Active within repulsion_radius metres of any obstacle (map or lidar).
-    # Set w_repulsion: 0.0 to disable.
+    # ── NEW: Absolute steering penalty ────────────────────────────────────────
+    # Penalises large δ directly — biases toward gentle arcs at all steps.
+    # Complements w_smooth (which penalises changes); these are independent.
+    w_steer:             0.05
+
+    # ── Obstacle costs ────────────────────────────────────────────────────────
+    w_obstacle:        100.0   # lidar occupancy binary hit
+    w_collision:      1500.0   # hard distance-field collision (large so optimizer avoids)
+    collision_radius:    0.05  # [m] — treat as crashed below this distance
+
+    # ── NEW: Exponential hazard ───────────────────────────────────────────────
+    # Replaces quadratic margin²: uses exp(−margin / (0.3·band))
+    # Steeper gradient near walls, stronger avoidance signal.
     w_repulsion:        80.0
-    repulsion_radius:    0.2      # [m]
+    repulsion_radius:    0.2   # [m] hazard active within this distance of walls
+
+    # ── NEW: Crash early-exit cost ────────────────────────────────────────────
+    # Crashed samples (dist < collision_radius) get this cost for all remaining steps.
+    # Should be >> typical trajectory cost so they have near-zero weight.
+    large_cost:       1.0e6
 
     # ── Heading discount ──────────────────────────────────────────────────────
     # heading_discount ∈ (0, 1]:
@@ -72,54 +103,75 @@ mppi_controller:
 
     # ── Node ──────────────────────────────────────────────────────────────────
     control_frequency:  50.0
-    mode:               "simulation"
+    mode:               "simulation"   # "simulation" or "hardware"
     odom_topic:         "/ego_racecar/odom"
     pose_topic:         "/pf/viz/inferred_pose"
     scan_topic:         "/scan"
     path_topic:         "/global_path"
     speed_topic:        "/global_speed"
-    drive_topic:        "/drive"             # hardware/mux may be remapped
+    drive_topic:        "/drive"
     map_frame:          "map"
     base_frame:         "base_link"
+
+    # ── Grids ─────────────────────────────────────────────────────────────────
     grid_size:          10.0
     grid_resolution:     0.05
+    car_width:           0.30
 
     # ── EMA output filters ────────────────────────────────────────────────────
-    ema_alpha_delta:     0.25
-    ema_alpha_speed:     0.4
+    ema_alpha_delta:     0.25   # 0=heavy smooth, 1=pass-through
+    ema_alpha_speed:     0.40
 
-    # ── Static map (optional) ─────────────────────────────────────────────────
-    # Set to your map.yaml path to enable long-range wall avoidance.
-    # Leave empty ("") for lidar-only mode.
-    # Example: "/home/docker-user/maps/track.yaml"
-    map_yaml_path:       "/home/stephen/Workspace/spring-2026/ESE-6150/mppi_ros2/config/hof_race.yaml"
+    # ── Map ───────────────────────────────────────────────────────────────────
+    map_yaml_path:       "/home/stephen/Workspace/spring-2026/ESE-6150/mppi_ros2/config/hof_race.yaml"     # path to map.yaml; "" = lidar only
+    publish_debug_grids: true
 
-    # ── Simulated random map obstacles ────────────────────────────────────────
-    # Obstacles are injected into the static map distance field at startup.
-    # Keep false on hardware.
-    simulate_random_obstacles: false
-    random_obstacle_count: 6
-    random_obstacle_radius: 0.25
-    random_obstacle_min_wall_clearance: 0.6
-    random_obstacle_seed: 7
+    # ── NEW: Follow-The-Gap warm-start ───────────────────────────────────────
+    # FTG runs on the lidar scan and provides a steering hint.
+    # This hint biases the MPPI sampling mean — MPPI still optimises the cost.
+    #
+    # ftg_prior_mode:
+    #   "off"   → disabled (pure PP bias, original behaviour) ← START HERE
+    #   "blend" → PP bias + FTG hint together                 ← try next
+    #   "only"  → FTG hint only, no PP bias                   ← most aggressive
+    #
+    # When to use FTG:
+    #   - Tight corridors where PP struggles to steer around obstacles
+    #   - When the car keeps cutting corners into walls
+    #   - NOT needed on open tracks — start with "off"
+    ftg_prior_mode:     "off"
+    ftg_bubble_radius:   0.5   # [m] safety bubble radius around closest lidar point
+    ftg_max_range:       3.0   # [m] clip long lidar ranges to this before gap search
+    ftg_lookahead:       1.5   # [m] PP lookahead used to compute FTG steering
+
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TUNING
+# TUNING GUIDE — for the new parameters
 # ══════════════════════════════════════════════════════════════════════════════
-# Still jittery steering:
-#   heading_discount: 0.97 → 0.93  (discount early steps more aggressively)
-#   ema_alpha_delta: 0.25 → 0.15
-#   w_smooth: 0.5 → 1.5
 #
-# Car doesn't react fast enough to corners:
-#   heading_discount: 0.97 → 0.99  (more uniform = stronger early signal)
-#   ema_alpha_delta: 0.25 → 0.35
-#   sigma_delta: 0.08 → 0.12
+# taper_alpha / taper_floor
+#   Trajectories wobble at the horizon end → raise taper_alpha (0.5→0.7)
+#   Car can't find corners → lower taper_alpha (0.5→0.2)
 #
-# Car clips walls (with map loaded):
-#   w_repulsion: 30 → 60
-#   repulsion_radius: 0.8 → 1.2
+# output_smoothing
+#   Still jittery after EMA → lower output_smoothing (0.8→0.6)
+#   Slow to react to corners → raise output_smoothing (0.8→0.95)
 #
-# Speed surges:
-#   ema_alpha_speed: 0.4 → 0.25
+# w_steer
+#   Car overshoots corners (turns too sharp) → raise w_steer (0.05→0.15)
+#   Car under-steers / cuts inside → lower w_steer (0.05→0.01)
+#
+# Exponential hazard (w_repulsion / repulsion_radius)
+#   Car still grazes walls → raise w_repulsion (80→150) or repulsion_radius (0.9→1.2)
+#   Car avoids too much open track → lower repulsion_radius (0.9→0.6)
+#
+# large_cost
+#   Keep >> 5×max_normal_cost. With current weights, normal costs ≈ 10-500,
+#   so 1e6 is well above threshold. Only lower if temperature is very high.
+#
+# FTG warm-start
+#   Start with "off". If the car struggles through narrow gaps:
+#     1. Set "blend" — watch /mppi/debug/ftg_steering vs /mppi/debug/mppi_steering
+#     2. If FTG steering is sensible but MPPI ignores it, raise path_bias_weight
+#     3. Try "only" only if "blend" works reliably
 # ══════════════════════════════════════════════════════════════════════════════
